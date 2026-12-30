@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Runtime state / credentials -- NEVER commit these.
+# (Default data dir is outside the repo; this is belt-and-braces for
+# anyone who points --data-dir into the checkout.)
+session.json
+owner.json
+state.json
+inbox.jsonl
+heartbeat.json
+qrcode.png
+qrcode.jpg
+qrcode.img
+.lock
+*.tmp
+data/
+*.log

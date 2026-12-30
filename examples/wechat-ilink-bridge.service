@@ -1,0 +1,27 @@
+# Example systemd unit for the bridge watch loop. NOT enabled by default.
+#
+# Install (after QR login + owner binding are done):
+#   cp examples/wechat-ilink-bridge.service ~/.config/systemd/user/
+#   # edit the two paths below to match your checkout
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now wechat-ilink-bridge.service
+#
+# The session credential stays in the data directory (default
+# ~/.local/share/wechat-ilink-bridge, mode 0600). Never put it in this unit.
+
+[Unit]
+Description=WeChat iLink bridge (long-poll receiver)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/wechat-ilink-bridge
+ExecStart=/usr/bin/python3 -m wechat_ilink_bridge watch
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

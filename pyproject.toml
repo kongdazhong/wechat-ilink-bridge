@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wechat-ilink-bridge"
+version = "0.1.0"
+description = "Self-written WeChat iLink bridge (text MVP), Python standard library only"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Daz" }]
+dependencies = []
+
+[project.scripts]
+wechat-ilink-bridge = "wechat_ilink_bridge.cli:main"
+
+[tool.setuptools]
+packages = ["wechat_ilink_bridge"]
