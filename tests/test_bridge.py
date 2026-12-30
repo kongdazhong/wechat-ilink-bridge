@@ -307,3 +307,34 @@ class TestClientErrors(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLocking(BridgeTestCase):
+    def test_poll_network_call_does_not_hold_lock(self):
+        # Regression: watch long-poll held the lock for ~40s, so a
+        # concurrent `send` timed out acquiring it. The network call
+        # must happen outside the lock.
+        self.seed_session_and_owner()
+        store = self.store
+        acquired = []
+
+        def transport(method, url, headers, body, timeout):
+            with store.lock(timeout=1.0):
+                acquired.append(True)
+            payload = {"msgs": [user_msg("m-lock")],
+                       "get_updates_buf": "cursor-1"}
+            return 200, {}, json.dumps(payload).encode()
+
+        client = ILinkClient(base_url="https://ilinkai.weixin.qq.com",
+                             bot_token="tok", transport=transport)
+        result = poll_once(store, client, owner_id=OWNER, queue=True)
+        self.assertEqual(acquired, [True])
+        self.assertEqual(result["queued"], 1)
+
+    def test_stale_lock_from_dead_process_is_stolen(self):
+        self.store.ensure_dir()
+        # PID 1 is alive; use an implausibly large PID for a dead holder.
+        self.store.lock_path.write_text("99999999")
+        with self.store.lock(timeout=2.0):
+            pass
+        self.assertFalse(self.store.lock_path.exists())

@@ -199,9 +199,23 @@ class DataStore:
             except FileExistsError:
                 try:
                     age = time.time() - self.lock_path.stat().st_mtime
+                    holder = int(self.lock_path.read_text().strip() or 0)
                 except FileNotFoundError:
                     continue
-                if age > stale_after:
+                except (ValueError, OSError):
+                    holder = 0
+                # A lock whose holder process is gone is abandoned,
+                # however fresh it looks (e.g. watch was killed
+                # mid-poll). Steal it instead of waiting out stale_after.
+                holder_dead = False
+                if holder and holder != os.getpid():
+                    try:
+                        os.kill(holder, 0)
+                    except ProcessLookupError:
+                        holder_dead = True
+                    except (PermissionError, OSError):
+                        holder_dead = False
+                if holder_dead or age > stale_after:
                     with contextlib.suppress(FileNotFoundError):
                         self.lock_path.unlink()
                     continue

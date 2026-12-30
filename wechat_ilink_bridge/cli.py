@@ -138,34 +138,40 @@ def poll_once(store: DataStore, client: ILinkClient, *, timeout: float = 40.0,
               owner_id: str | None = None, queue: bool = True) -> dict[str, Any]:
     """One getupdates round. Updates the persisted cursor, optionally queues
     owner messages. Returns stats plus the normalised records seen."""
-    state = store.load_state()
-    data = client.get_updates(state.get("get_updates_buf") or "", timeout=timeout)
+    # Network long-poll happens WITHOUT the inter-process lock, so a
+    # concurrent `send` is never blocked behind a ~40s getupdates call.
+    # The lock only guards the short state-merge below.
+    cursor = (store.load_state().get("get_updates_buf") or "")
+    data = client.get_updates(cursor, timeout=timeout)
     new_cursor = data.get("get_updates_buf")
-    if isinstance(new_cursor, str) and new_cursor:
-        state["get_updates_buf"] = new_cursor
     raw_msgs = data.get("msgs") or data.get("messages") or []
     records = [r for r in (normalise_message(m) for m in raw_msgs if isinstance(m, dict))
                if r is not None]
-    seen = set(state.get("seen_message_ids") or [])
-    fresh: list[dict[str, Any]] = []
-    for record in records:
-        if record["message_id"] in seen:
-            continue
-        seen.add(record["message_id"])
-        fresh.append(record)
-    state["seen_message_ids"] = sorted(seen)[-2000:]
-    for record in fresh:
-        if record.get("context_token"):
-            state.setdefault("context_tokens", {})[record["from_user_id"]] = \
-                record["context_token"]
-    state["last_poll_at"] = int(time.time())
-    state.pop("last_error", None)
-    queued = 0
-    if queue:
-        to_queue = [r for r in fresh if owner_id is None or r["from_user_id"] == owner_id]
-        queued = store.append_inbox(to_queue)
-    store.save_state(state)
-    store.touch_heartbeat({"queued": queued, "received": len(records)})
+    with store.lock():
+        state = store.load_state()
+        if isinstance(new_cursor, str) and new_cursor:
+            state["get_updates_buf"] = new_cursor
+        seen = set(state.get("seen_message_ids") or [])
+        fresh: list[dict[str, Any]] = []
+        for record in records:
+            if record["message_id"] in seen:
+                continue
+            seen.add(record["message_id"])
+            fresh.append(record)
+        state["seen_message_ids"] = sorted(seen)[-2000:]
+        for record in fresh:
+            if record.get("context_token"):
+                state.setdefault("context_tokens", {})[record["from_user_id"]] = \
+                    record["context_token"]
+        state["last_poll_at"] = int(time.time())
+        state.pop("last_error", None)
+        queued = 0
+        if queue:
+            to_queue = [r for r in fresh
+                        if owner_id is None or r["from_user_id"] == owner_id]
+            queued = store.append_inbox(to_queue)
+        store.save_state(state)
+        store.touch_heartbeat({"queued": queued, "received": len(records)})
     return {"received": len(records), "fresh": fresh, "queued": queued,
             "cursor_updated": bool(new_cursor)}
 
@@ -187,23 +193,22 @@ def cmd_bind(args: argparse.Namespace, store: DataStore,
     out(f"BIND_WAITING window_seconds={int(args.timeout)}")
     print("Send the bot any WeChat message now; the first sender becomes "
           "the owner.", file=sys.stderr)
-    with store.lock(timeout=max(30.0, args.timeout + 10)):
-        while now() < deadline:
-            remaining = max(1.0, deadline - now())
-            result = poll_once(store, client, timeout=min(40.0, remaining + 5),
-                               owner_id=None, queue=False)
-            for record in result["fresh"]:
-                owner = store.save_owner(record["from_user_id"])
-                out(f"BIND_OK:{owner['owner_id']}")
-                if not args.no_welcome:
-                    try:
-                        _send_text(store, client, owner["owner_id"], WELCOME_TEXT,
-                                   context_token=record.get("context_token") or "",
-                                   key=f"welcome-{owner['owner_id']}")
-                        out("BIND_WELCOME_SENT")
-                    except ILinkError as exc:
-                        out(f"BIND_WELCOME_FAILED:{exc}")
-                return 0
+    while now() < deadline:
+        remaining = max(1.0, deadline - now())
+        result = poll_once(store, client, timeout=min(40.0, remaining + 5),
+                           owner_id=None, queue=False)
+        for record in result["fresh"]:
+            owner = store.save_owner(record["from_user_id"])
+            out(f"BIND_OK:{owner['owner_id']}")
+            if not args.no_welcome:
+                try:
+                    _send_text(store, client, owner["owner_id"], WELCOME_TEXT,
+                               context_token=record.get("context_token") or "",
+                               key=f"welcome-{owner['owner_id']}")
+                    out("BIND_WELCOME_SENT")
+                except ILinkError as exc:
+                    out(f"BIND_WELCOME_FAILED:{exc}")
+            return 0
     out("BIND_TIMEOUT")
     return 1
 
@@ -215,9 +220,8 @@ def cmd_poll(args: argparse.Namespace, store: DataStore,
     if not owner:
         raise ILinkError("no owner bound yet: run `bind` first")
     client = _client(store, transport)
-    with store.lock():
-        result = poll_once(store, client, timeout=args.timeout,
-                           owner_id=owner["owner_id"], queue=True)
+    result = poll_once(store, client, timeout=args.timeout,
+                       owner_id=owner["owner_id"], queue=True)
     out(f"POLL_OK received={result['received']} queued={result['queued']}")
     return 0
 
@@ -235,9 +239,8 @@ def cmd_watch(args: argparse.Namespace, store: DataStore,
     out("WATCH_STARTED")
     while True:
         try:
-            with store.lock():
-                result = poll_once(store, client, timeout=args.timeout,
-                                   owner_id=owner["owner_id"], queue=True)
+            result = poll_once(store, client, timeout=args.timeout,
+                               owner_id=owner["owner_id"], queue=True)
             failures = 0
             if result["queued"]:
                 out(f"WATCH_QUEUED count={result['queued']}")
@@ -268,19 +271,22 @@ def cmd_watch(args: argparse.Namespace, store: DataStore,
 def _send_text(store: DataStore, client: ILinkClient, to_user_id: str, text: str,
                *, context_token: str = "", key: str | None = None) -> str:
     """Send with idempotency. Returns 'sent' or 'already_sent'."""
-    state = store.load_state()
-    if key and key in (state.get("sent_keys") or {}):
-        return "already_sent"
+    with store.lock():
+        state = store.load_state()
+        if key and key in (state.get("sent_keys") or {}):
+            return "already_sent"
     if not context_token:
         context_token = (state.get("context_tokens") or {}).get(to_user_id, "")
     client_id = client_id_for_key(key) if key else None
     client.send_text(to_user_id, text, context_token=context_token, client_id=client_id)
     if key:
-        state = store.load_state()
-        state.setdefault("sent_keys", {})[key] = {
-            "to_user_id": to_user_id, "client_id": client_id, "sent_at": int(time.time()),
-        }
-        store.save_state(state)
+        with store.lock():
+            state = store.load_state()
+            state.setdefault("sent_keys", {})[key] = {
+                "to_user_id": to_user_id, "client_id": client_id,
+                "sent_at": int(time.time()),
+            }
+            store.save_state(state)
     return "sent"
 
 
@@ -295,9 +301,8 @@ def cmd_send(args: argparse.Namespace, store: DataStore,
     if not text:
         raise ILinkError("empty text")
     client = _client(store, transport)
-    with store.lock():
-        result = _send_text(store, client, to_user_id, text,
-                            context_token=args.context_token or "", key=args.key)
+    result = _send_text(store, client, to_user_id, text,
+                        context_token=args.context_token or "", key=args.key)
     out("SEND_ALREADY_SENT" if result == "already_sent" else "SEND_OK")
     return 0
 
